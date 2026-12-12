@@ -71,6 +71,14 @@ jobs:
           # jadi path itu salah -> arch.h tak ketemu. Tambahkan -I absolut yang pasti benar.
           printf '\nccflags-y += -I%s/kernel/include -I%s/kernel\n' "$SUKI" "$SUKI" >> "$SUKI/kernel/Makefile"
           echo "Appended arch.h include path:"; tail -n2 "$SUKI/kernel/Makefile"
+          # FIX: Bug SukiSU sendiri. kernel_compat.h mengaktifkan KSU_CAN_USE_KPM utk kernel
+          # >=4.4.0, padahal komentarnya menyatakan KPM butuh interface 5.10+. kpm.c memakai
+          # access_ok(addr,size) gaya 5.0, sedangkan 4.14 butuh access_ok(type,addr,size)
+          # -> error "too few arguments". Naikkan gate ke 5.10 (sesuai maksud komentar) agar
+          # kpm/cpu_spoof benar2 di-compile-out di 4.14. Tidak dibutuhkan utk sembunyikan root.
+          KC="$SUKI/kernel/kernel_compat.h"
+          perl -0pi -e 's/#if LINUX_VERSION_CODE >= KERNEL_VERSION\(4, 4, 0\)\n#define KSU_CAN_USE_KPM/#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)\n#define KSU_CAN_USE_KPM/' "$KC"
+          echo "KPM gate sekarang:"; grep -n -B1 'KSU_CAN_USE_KPM' "$KC"
           # Patch kernel tree untuk Clang 20 (sama seperti resep GinkgoBrutal yg terbukti)
           if [ -f "fs/proc/cmdline.c" ] && ! grep -q "<asm/setup.h>" fs/proc/cmdline.c; then
             sed -i '0,/^#include <linux\/.*>$/s//&\n#include <asm\/setup.h>/' fs/proc/cmdline.c
