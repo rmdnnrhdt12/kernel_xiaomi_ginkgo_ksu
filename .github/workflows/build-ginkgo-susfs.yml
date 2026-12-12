@@ -1,0 +1,120 @@
+name: Build Ginkgo SUSFS (real)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android || true
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache cpio curl device-tree-compiler dwarves \
+            file flex git kmod gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
+            libelf-dev libncurses-dev libssl-dev lld llvm clang python3 python-is-python3 \
+            tar u-boot-tools xz-utils zip zstd
+          dtc --version
+
+      - name: Apply KernelSU-Next local patches
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f patches/apply.sh ]; then
+            bash patches/apply.sh
+          fi
+          ls -la KernelSU-Next | head
+          git -C KernelSU-Next rev-list --count HEAD || true
+
+      - name: Download AOSP Clang r547379
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/clang"
+          URL1="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r547379.tar.gz"
+          URL2="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main-kernel/clang-r547379.tar.gz"
+          curl -fL --retry 3 --retry-delay 5 "$URL1" -o /tmp/clang.tar.gz || \
+            curl -fL --retry 3 --retry-delay 5 "$URL2" -o /tmp/clang.tar.gz
+          tar -xf /tmp/clang.tar.gz -C "$HOME/clang"
+          rm -f /tmp/clang.tar.gz
+          "$HOME/clang/bin/clang" --version
+          # mkdtboimg for wrapping overlay dtbo
+          mkdir -p "$HOME/tools"
+          curl -fL --retry 3 \
+            "https://android.googlesource.com/platform/system/libufdt/+/refs/heads/main/utils/src/mkdtboimg.py?format=TEXT" \
+            | base64 -d > "$HOME/tools/mkdtboimg.py"
+          chmod +x "$HOME/tools/mkdtboimg.py"
+
+      - name: Configure defconfig (trinket-perf + xiaomi-trinket + ginkgo[susfs])
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/clang/bin:$PATH"
+          CFG="arch/arm64/configs"
+          : > "$CFG/ginkgo_susfs_defconfig"
+          for c in vendor/trinket-perf_defconfig vendor/xiaomi-trinket.config vendor/ginkgo.config; do
+            if [ -f "$CFG/$c" ]; then
+              cat "$CFG/$c" >> "$CFG/ginkgo_susfs_defconfig"
+              echo "" >> "$CFG/ginkgo_susfs_defconfig"
+              echo "merged: $c"
+            else
+              echo "WARN missing: $c"
+            fi
+          done
+          MK=(O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- DTC_EXT="$(which dtc)")
+          make "${MK[@]}" ginkgo_susfs_defconfig
+          echo "=== verifikasi KSU + SUSFS di out/.config ==="
+          grep -E 'CONFIG_KSU=|CONFIG_KSU_MANUAL_HOOK=|CONFIG_KPROBES=|CONFIG_KSU_SUSFS=|CONFIG_KSU_SUSFS_SUS_MOUNT=|CONFIG_KSU_SUSFS_TRY_UMOUNT=' out/.config || true
+          grep -q '^CONFIG_KSU=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS=y$' out/.config
+
+      - name: Build kernel
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/clang/bin:$PATH"
+          MK=(O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- DTC_EXT="$(which dtc)")
+          make -j"$(nproc)" "${MK[@]}" Image.gz-dtb 2>&1 | tee /tmp/build.log
+          make -j"$(nproc)" "${MK[@]}" Image.gz dtbs 2>&1 | tee -a /tmp/build.log || true
+          grep -iE "KernelSU|SUSFS" /tmp/build.log | head -20 || true
+
+      - name: Collect outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/kernel_out"
+          rm -rf "$OUT"; mkdir -p "$OUT"
+          B=out/arch/arm64/boot
+          [ -f "$B/Image.gz-dtb" ] && cp -f "$B/Image.gz-dtb" "$OUT/"
+          [ -f "$B/Image.gz" ] && cp -f "$B/Image.gz" "$OUT/"
+          cp -f out/.config "$OUT/kernel.config"
+          # all dtb/dtbo found
+          find "$B/dts" -name '*.dtb'  -exec sh -c 'cp -f "$1" "$2/$(basename "$1")"' _ {} "$OUT" \; 2>/dev/null || true
+          mkdir -p "$OUT/overlays"
+          find "$B/dts" -name '*.dtbo' -exec sh -c 'cp -f "$1" "$2/$(basename "$1")"' _ {} "$OUT/overlays" \; 2>/dev/null || true
+          # try wrap overlay(s) into dtbo.img
+          OVL=$(find "$B/dts" -name '*overlay*.dtbo' | sort || true)
+          [ -z "$OVL" ] && OVL=$(find "$B/dts" -name '*.dtbo' | sort || true)
+          if [ -n "$OVL" ]; then
+            python3 "$HOME/tools/mkdtboimg.py" create "$OUT/dtbo.img" --page_size=4096 $OVL || echo "mkdtboimg gagal (opsional)"
+          fi
+          echo "=== hasil ==="
+          ls -la "$OUT" "$OUT/overlays" 2>/dev/null || true
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ginkgo-susfs-kernel
+          path: kernel_out/
+          retention-days: 30
