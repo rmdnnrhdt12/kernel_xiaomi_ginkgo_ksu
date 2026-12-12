@@ -59,6 +59,13 @@ jobs:
           rm -rf drivers/sukisu
           ln -s "$SUKI" drivers/sukisu
           ls -l drivers/sukisu/kernel/Kconfig
+          # FIX: linux/static_call.h hanya ada di kernel 5.10+; 4.14 tak punya.
+          # SukiSU meng-include-nya tanpa syarat di kernel_includes.h -> jaga dgn versi.
+          KI="$SUKI/kernel/kernel_includes.h"
+          if grep -q '#include <linux/static_call.h>' "$KI"; then
+            sed -i 's|^#include <linux/static_call.h>|#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)\n#include <linux/static_call.h>\n#endif|' "$KI"
+            echo "Patched static_call.h include guard:"; grep -n 'static_call.h' "$KI"
+          fi
           # Patch kernel tree untuk Clang 20 (sama seperti resep GinkgoBrutal yg terbukti)
           if [ -f "fs/proc/cmdline.c" ] && ! grep -q "<asm/setup.h>" fs/proc/cmdline.c; then
             sed -i '0,/^#include <linux\/.*>$/s//&\n#include <asm\/setup.h>/' fs/proc/cmdline.c
