@@ -66,6 +66,11 @@ jobs:
             sed -i 's|^#include <linux/static_call.h>|#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)\n#include <linux/static_call.h>\n#endif|' "$KI"
             echo "Patched static_call.h include guard:"; grep -n 'static_call.h' "$KI"
           fi
+          # FIX: arch.h ada di kernel/include/arch.h, tapi Makefile SukiSU hardcode
+          # -I.../drivers/kernelsu/include (asumsi dir kernelsu). FlopKernel pakai drivers/sukisu,
+          # jadi path itu salah -> arch.h tak ketemu. Tambahkan -I absolut yang pasti benar.
+          printf '\nccflags-y += -I%s/kernel/include -I%s/kernel\n' "$SUKI" "$SUKI" >> "$SUKI/kernel/Makefile"
+          echo "Appended arch.h include path:"; tail -n2 "$SUKI/kernel/Makefile"
           # Patch kernel tree untuk Clang 20 (sama seperti resep GinkgoBrutal yg terbukti)
           if [ -f "fs/proc/cmdline.c" ] && ! grep -q "<asm/setup.h>" fs/proc/cmdline.c; then
             sed -i '0,/^#include <linux\/.*>$/s//&\n#include <asm\/setup.h>/' fs/proc/cmdline.c
