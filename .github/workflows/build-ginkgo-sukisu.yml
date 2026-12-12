@@ -1,0 +1,149 @@
+name: Build Ginkgo SukiSU Ultra
+
+on:
+  workflow_dispatch:
+    inputs:
+      enable_susfs:
+        description: "Aktifkan SUSFS (builtin branch mendukung; matikan bila build gagal simbol susfs)"
+        type: boolean
+        default: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: "[1/6] Dependensi"
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android || true
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache cpio curl device-tree-compiler dwarves \
+            file flex git kmod gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
+            libelf-dev libncurses-dev libssl-dev lld llvm python3 python-is-python3 \
+            tar u-boot-tools xz-utils zip zstd
+
+      - name: "[2/6] Source FlopKernel + Clang r547379 + GCC ARM32"
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/clang" "$HOME/tools"
+          git clone --depth=1 --branch floppy-unity \
+            https://github.com/FlopKernel-Series/flop_trinket-mi_kernel.git "$GITHUB_WORKSPACE/kernel"
+          URL1="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r547379.tar.gz"
+          URL2="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main-kernel/clang-r547379.tar.gz"
+          curl -fL --retry 3 --retry-delay 5 "$URL1" -o /tmp/clang.tar.gz || \
+            curl -fL --retry 3 --retry-delay 5 "$URL2" -o /tmp/clang.tar.gz
+          tar -xf /tmp/clang.tar.gz -C "$HOME/clang"; rm -f /tmp/clang.tar.gz
+          "$HOME/clang/bin/clang" --version
+          if git clone --depth=1 https://github.com/KudProject/arm-linux-androideabi-4.9.git "$HOME/gcc32"; then
+            echo "ARM32_PREFIX=$HOME/gcc32/bin/arm-linux-androideabi-" >> "$GITHUB_ENV"
+          else
+            echo "ARM32_PREFIX=arm-linux-gnueabi-" >> "$GITHUB_ENV"
+          fi
+          curl -fL --retry 3 "https://android.googlesource.com/platform/system/libufdt/+/refs/heads/main/utils/src/mkdtboimg.py?format=TEXT" | base64 -d > "$HOME/tools/mkdtboimg.py"
+          chmod +x "$HOME/tools/mkdtboimg.py"
+
+      - name: "[3/6] Integrasi SukiSU Ultra (builtin) + patch kernel"
+        working-directory: kernel
+        shell: bash
+        run: |
+          set -euo pipefail
+          SUKI="$HOME/SukiSU"
+          # FULL clone (bukan depth=1) agar versi KSU terhitung tinggi
+          git clone --branch builtin https://github.com/SukiSU-Ultra/SukiSU-Ultra.git "$SUKI"
+          echo "SukiSU commit count: $(git -C "$SUKI" rev-list --count HEAD)"
+          # FlopKernel layout: drivers/sukisu -> repo root (Kconfig: drivers/sukisu/kernel/Kconfig)
+          rm -rf drivers/sukisu
+          ln -s "$SUKI" drivers/sukisu
+          ls -l drivers/sukisu/kernel/Kconfig
+          # Patch kernel tree untuk Clang 20 (sama seperti resep GinkgoBrutal yg terbukti)
+          if [ -f "fs/proc/cmdline.c" ] && ! grep -q "<asm/setup.h>" fs/proc/cmdline.c; then
+            sed -i '0,/^#include <linux\/.*>$/s//&\n#include <asm\/setup.h>/' fs/proc/cmdline.c
+          fi
+          if [ -f "include/linux/battery_saver.h" ]; then
+            python3 - <<'PY'
+          import re
+          from pathlib import Path
+          p = Path("include/linux/battery_saver.h")
+          t = p.read_text()
+          n = re.sub(r'(\b(?:static\s+inline|inline|extern|void|bool|int|unsigned\s+\w+)\s+[A-Za-z_][A-Za-z0-9_*\s]*?\b[A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)', r'\1(void)', t)
+          if n != t: p.write_text(n)
+          PY
+          fi
+
+      - name: "[4/6] Konfigurasi Defconfig (SukiSU + Manual Hook)"
+        working-directory: kernel
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/clang/bin:$PATH"
+          CFG_LIST="vendor/trinket-perf_defconfig"
+          [ -f "arch/arm64/configs/vendor/xiaomi-trinket.config" ] && CFG_LIST="$CFG_LIST vendor/xiaomi-trinket.config"
+          [ -f "arch/arm64/configs/vendor/floppy.config" ] && CFG_LIST="$CFG_LIST vendor/floppy.config"
+          [ -f "arch/arm64/configs/vendor/ginkgo.config" ] && CFG_LIST="$CFG_LIST vendor/ginkgo.config"
+          echo "Defconfig sources: $CFG_LIST"
+          : > arch/arm64/configs/ginkgo_suki_defconfig
+          for c in $CFG_LIST; do cat "arch/arm64/configs/$c" >> arch/arm64/configs/ginkgo_suki_defconfig; echo "" >> arch/arm64/configs/ginkgo_suki_defconfig; done
+
+          MAKE_ARGS=(O=out ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip DTC_EXT="$(which dtc)" CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32="$ARM32_PREFIX" CROSS_COMPILE_COMPAT="$ARM32_PREFIX")
+          make "${MAKE_ARGS[@]}" ginkgo_suki_defconfig
+
+          SC="scripts/config --file out/.config"
+          $SC --disable CONFIG_LOCALVERSION_AUTO
+          $SC --enable CONFIG_IKCONFIG --enable CONFIG_IKCONFIG_PROC --enable CONFIG_OVERLAY_FS
+          # Pilih varian SukiSU + manual hook, matikan varian & hook lain
+          $SC --disable CONFIG_KSU_NEXT --disable CONFIG_KSU_XXKSU --disable CONFIG_KSU_NONE || true
+          $SC --enable CONFIG_KSU_SUKI
+          $SC --enable CONFIG_KSU
+          $SC --enable CONFIG_KSU_MANUAL_HOOK
+          $SC --disable CONFIG_KSU_KPROBES_HOOK --disable CONFIG_KSU_TRACEPOINT_HOOK --disable CONFIG_KSU_SYSCALL_HOOK || true
+          $SC --disable CONFIG_KPROBES --disable CONFIG_KPROBE_EVENTS || true
+          if [ "${{ inputs.enable_susfs }}" = "true" ]; then
+            for s in CONFIG_KSU_SUSFS CONFIG_KSU_SUSFS_SUS_PATH CONFIG_KSU_SUSFS_SUS_MOUNT CONFIG_KSU_SUSFS_SUS_KSTAT CONFIG_KSU_SUSFS_TRY_UMOUNT CONFIG_KSU_SUSFS_SPOOF_UNAME CONFIG_KSU_SUSFS_ENABLE_LOG CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG CONFIG_KSU_SUSFS_OPEN_REDIRECT; do
+              $SC --enable $s || true
+            done
+          fi
+          make "${MAKE_ARGS[@]}" olddefconfig
+          echo "=== Verifikasi ==="
+          grep -E 'CONFIG_KSU=|CONFIG_KSU_SUKI=|CONFIG_KSU_NEXT|CONFIG_KSU_MANUAL_HOOK=|CONFIG_KPROBES=|CONFIG_KSU_SUSFS=' out/.config || true
+          grep -q "^CONFIG_KSU=y$" out/.config
+          grep -q "^CONFIG_KSU_SUKI=y$" out/.config
+          ! grep -q "^CONFIG_KPROBES=y$" out/.config
+
+      - name: "[5/6] Compile"
+        working-directory: kernel
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/clang/bin:$PATH"
+          MAKE_ARGS=(O=out ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip DTC_EXT="$(which dtc)" CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32="$ARM32_PREFIX" CROSS_COMPILE_COMPAT="$ARM32_PREFIX")
+          make -j"$(nproc)" "${MAKE_ARGS[@]}" Image.gz-dtb 2>&1 | tee /tmp/build.log
+          make -j"$(nproc)" "${MAKE_ARGS[@]}" Image.gz dtbs 2>&1 | tee -a /tmp/build.log || true
+          grep -iE "SukiSU|KernelSU|SUSFS" /tmp/build.log | head -10 || true
+
+      - name: "[6/6] Kumpulkan output + upload"
+        working-directory: kernel
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/kernel_out"; rm -rf "$OUT"; mkdir -p "$OUT/overlays"
+          B=out/arch/arm64/boot
+          [ -f "$B/Image.gz-dtb" ] && cp -f "$B/Image.gz-dtb" "$OUT/"
+          [ -f "$B/Image.gz" ] && cp -f "$B/Image.gz" "$OUT/"
+          cp -f out/.config "$OUT/kernel.config"
+          DTB=$(find "$B/dts" -name '*trinket*.dtb' | sort || true)
+          [ -n "$DTB" ] && cat $DTB > "$OUT/dtb"
+          find "$B/dts" -name '*.dtbo' -exec sh -c 'cp -f "$1" "$2/$(basename "$1")"' _ {} "$OUT/overlays" \; 2>/dev/null || true
+          OVL=$(find "$B/dts" -name '*overlay*.dtbo' | sort || true)
+          [ -n "$OVL" ] && python3 "$HOME/tools/mkdtboimg.py" create "$OUT/dtbo.img" --page_size=4096 $OVL || true
+          ls -la "$OUT"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ginkgo-sukisu-kernel
+          path: kernel_out/
+          retention-days: 30
