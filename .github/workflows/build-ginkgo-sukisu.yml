@@ -46,39 +46,19 @@ jobs:
           curl -fL --retry 3 "https://android.googlesource.com/platform/system/libufdt/+/refs/heads/main/utils/src/mkdtboimg.py?format=TEXT" | base64 -d > "$HOME/tools/mkdtboimg.py"
           chmod +x "$HOME/tools/mkdtboimg.py"
 
-      - name: "[3/6] Integrasi SukiSU Ultra (builtin) + patch kernel"
+      - name: "[3/6] Pakai SukiSU bawaan FlopKernel + patch Clang"
         working-directory: kernel
         shell: bash
         run: |
           set -euo pipefail
-          SUKI="$HOME/SukiSU"
-          # FULL clone (bukan depth=1) agar versi KSU terhitung tinggi
-          git clone --branch builtin https://github.com/SukiSU-Ultra/SukiSU-Ultra.git "$SUKI"
-          echo "SukiSU commit count: $(git -C "$SUKI" rev-list --count HEAD)"
-          # FlopKernel layout: drivers/sukisu -> repo root (Kconfig: drivers/sukisu/kernel/Kconfig)
-          rm -rf drivers/sukisu
-          ln -s "$SUKI" drivers/sukisu
-          ls -l drivers/sukisu/kernel/Kconfig
-          # FIX: linux/static_call.h hanya ada di kernel 5.10+; 4.14 tak punya.
-          # SukiSU meng-include-nya tanpa syarat di kernel_includes.h -> jaga dgn versi.
-          KI="$SUKI/kernel/kernel_includes.h"
-          if grep -q '#include <linux/static_call.h>' "$KI"; then
-            sed -i 's|^#include <linux/static_call.h>|#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)\n#include <linux/static_call.h>\n#endif|' "$KI"
-            echo "Patched static_call.h include guard:"; grep -n 'static_call.h' "$KI"
-          fi
-          # FIX: arch.h ada di kernel/include/arch.h, tapi Makefile SukiSU hardcode
-          # -I.../drivers/kernelsu/include (asumsi dir kernelsu). FlopKernel pakai drivers/sukisu,
-          # jadi path itu salah -> arch.h tak ketemu. Tambahkan -I absolut yang pasti benar.
-          printf '\nccflags-y += -I%s/kernel/include -I%s/kernel\n' "$SUKI" "$SUKI" >> "$SUKI/kernel/Makefile"
-          echo "Appended arch.h include path:"; tail -n2 "$SUKI/kernel/Makefile"
-          # FIX: Bug SukiSU sendiri. kernel_compat.h mengaktifkan KSU_CAN_USE_KPM utk kernel
-          # >=4.4.0, padahal komentarnya menyatakan KPM butuh interface 5.10+. kpm.c memakai
-          # access_ok(addr,size) gaya 5.0, sedangkan 4.14 butuh access_ok(type,addr,size)
-          # -> error "too few arguments". Naikkan gate ke 5.10 (sesuai maksud komentar) agar
-          # kpm/cpu_spoof benar2 di-compile-out di 4.14. Tidak dibutuhkan utk sembunyikan root.
-          KC="$SUKI/kernel/kernel_compat.h"
-          perl -0pi -e 's/#if LINUX_VERSION_CODE >= KERNEL_VERSION\(4, 4, 0\)\n#define KSU_CAN_USE_KPM/#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)\n#define KSU_CAN_USE_KPM/' "$KC"
-          echo "KPM gate sekarang:"; grep -n -B1 'KSU_CAN_USE_KPM' "$KC"
+          # PENTING: FlopKernel floppy-unity SUDAH membundel SukiSU terintegrasi di drivers/sukisu
+          # (hook/setuid_hook.c mendefinisikan ksu_handle_setresuid dll) BESERTA SUSFS sisi-kernel
+          # (fs/susfs.c, include/linux/susfs.h). JANGAN clone/ganti upstream SukiSU — layout &
+          # API-nya beda (menyebabkan error static_call/arch.h/KPM/susfs/undefined-symbol di build
+          # #1-#5). Cukup pilih CONFIG_KSU_SUKI di defconfig.
+          test -f drivers/sukisu/kernel/hook/setuid_hook.c && echo "OK: SukiSU bawaan FlopKernel ada"
+          test -f fs/susfs.c && test -f include/linux/susfs.h && echo "OK: SUSFS sisi-kernel ada"
+          grep -rq 'int ksu_handle_setresuid' drivers/sukisu/kernel/hook/setuid_hook.c && echo "OK: ksu_handle_setresuid terdefinisi"
           # Patch kernel tree untuk Clang 20 (sama seperti resep GinkgoBrutal yg terbukti)
           if [ -f "fs/proc/cmdline.c" ] && ! grep -q "<asm/setup.h>" fs/proc/cmdline.c; then
             sed -i '0,/^#include <linux\/.*>$/s//&\n#include <asm\/setup.h>/' fs/proc/cmdline.c
@@ -125,9 +105,8 @@ jobs:
           if [ "${{ inputs.enable_susfs }}" = "true" ]; then
             for s in $SUSFS_FLAGS; do $SC --enable $s || true; done
           else
-            # FlopKernel floppy-unity TIDAK punya patch SUSFS sisi-kernel (fs/susfs.c,
-            # include/linux/susfs.h). SukiSU builtin default CONFIG_KSU_SUSFS=y -> adb_root.c
-            # memakai susfs_starts_with/ends_with yg tak terdeklarasi. Matikan eksplisit.
+            # Cadangan: bila SUSFS bikin masalah, matikan eksplisit (FlopKernel punya susfs
+            # sisi-kernel, jadi normalnya enable_susfs=true aman dgn SukiSU bawaan).
             for s in $SUSFS_FLAGS; do $SC --disable $s || true; done
           fi
           make "${MAKE_ARGS[@]}" olddefconfig
