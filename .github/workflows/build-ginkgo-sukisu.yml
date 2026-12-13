@@ -121,10 +121,14 @@ jobs:
           $SC --enable CONFIG_KSU_MANUAL_HOOK
           $SC --disable CONFIG_KSU_KPROBES_HOOK --disable CONFIG_KSU_TRACEPOINT_HOOK --disable CONFIG_KSU_SYSCALL_HOOK || true
           $SC --disable CONFIG_KPROBES --disable CONFIG_KPROBE_EVENTS || true
+          SUSFS_FLAGS="CONFIG_KSU_SUSFS CONFIG_KSU_SUSFS_SUS_PATH CONFIG_KSU_SUSFS_SUS_MOUNT CONFIG_KSU_SUSFS_SUS_KSTAT CONFIG_KSU_SUSFS_TRY_UMOUNT CONFIG_KSU_SUSFS_SPOOF_UNAME CONFIG_KSU_SUSFS_ENABLE_LOG CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG CONFIG_KSU_SUSFS_OPEN_REDIRECT"
           if [ "${{ inputs.enable_susfs }}" = "true" ]; then
-            for s in CONFIG_KSU_SUSFS CONFIG_KSU_SUSFS_SUS_PATH CONFIG_KSU_SUSFS_SUS_MOUNT CONFIG_KSU_SUSFS_SUS_KSTAT CONFIG_KSU_SUSFS_TRY_UMOUNT CONFIG_KSU_SUSFS_SPOOF_UNAME CONFIG_KSU_SUSFS_ENABLE_LOG CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG CONFIG_KSU_SUSFS_OPEN_REDIRECT; do
-              $SC --enable $s || true
-            done
+            for s in $SUSFS_FLAGS; do $SC --enable $s || true; done
+          else
+            # FlopKernel floppy-unity TIDAK punya patch SUSFS sisi-kernel (fs/susfs.c,
+            # include/linux/susfs.h). SukiSU builtin default CONFIG_KSU_SUSFS=y -> adb_root.c
+            # memakai susfs_starts_with/ends_with yg tak terdeklarasi. Matikan eksplisit.
+            for s in $SUSFS_FLAGS; do $SC --disable $s || true; done
           fi
           make "${MAKE_ARGS[@]}" olddefconfig
           echo "=== Verifikasi ==="
